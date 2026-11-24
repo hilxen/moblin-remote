@@ -38,6 +38,61 @@ class MessageCodecTest(unittest.TestCase):
         message = json.loads(protocol.encode_set_server_bitrate_request(2, None))
         self.assertEqual(message["request"]["data"]["setServerBitrate"], {})
 
+    def test_decode_event_unwraps_data(self):
+        case, fields = protocol.decode_event({"data": {"telemetry": {"capturedAt": 0}}})
+        self.assertEqual(case, "telemetry")
+        self.assertEqual(fields, {"capturedAt": 0})
+
+
+class AppleEpochTest(unittest.TestCase):
+    def test_known_reference_date(self):
+        # 2001-01-01T00:00:00Z is Apple's reference date (apple epoch 0) and is
+        # exactly 978307200 Unix-epoch seconds - a widely-documented constant,
+        # not something either side computes at runtime, so pin it directly.
+        self.assertEqual(protocol.from_apple_epoch(0), 978307200)
+        self.assertEqual(protocol.to_apple_epoch(978307200), 0)
+
+    def test_round_trips(self):
+        unix_s = 1_795_000_000.5
+        self.assertAlmostEqual(protocol.from_apple_epoch(protocol.to_apple_epoch(unix_s)), unix_s)
+
+
+class TelemetryCodecTest(unittest.TestCase):
+    def test_decode_telemetry_converts_captured_at_and_field_names(self):
+        event_fields = {
+            "location": {"latitude": 40.7, "longitude": -74.0, "course": 180.5, "speed": 12.3},
+            "deviceHeadingDegrees": 181.2,
+            "horizontalAccuracy": 5.0,
+            "capturedAt": protocol.to_apple_epoch(1_795_000_000.0),
+        }
+        sample = protocol.decode_telemetry(event_fields)
+        self.assertEqual(sample["latitude"], 40.7)
+        self.assertEqual(sample["longitude"], -74.0)
+        self.assertEqual(sample["course"], 180.5)
+        self.assertEqual(sample["speed"], 12.3)
+        self.assertEqual(sample["device_heading_degrees"], 181.2)
+        self.assertEqual(sample["horizontal_accuracy"], 5.0)
+        self.assertAlmostEqual(sample["captured_at"], 1_795_000_000.0)
+
+    def test_decode_telemetry_allows_null_device_heading(self):
+        event_fields = {
+            "location": {"latitude": 0, "longitude": 0, "course": 0, "speed": 0},
+            "deviceHeadingDegrees": None,
+            "horizontalAccuracy": 10.0,
+            "capturedAt": 0,
+        }
+        sample = protocol.decode_telemetry(event_fields)
+        self.assertIsNone(sample["device_heading_degrees"])
+
+
+class PongCodecTest(unittest.TestCase):
+    def test_encode_pong_echoes_sent_at_and_converts_to_apple_epoch(self):
+        sent_at_unix = 1_795_000_000.0
+        message = json.loads(protocol.encode_pong(sent_at_unix, replied_at_unix_s=sent_at_unix + 0.05))
+        pong = message["pong"]
+        self.assertAlmostEqual(protocol.from_apple_epoch(pong["echoedSentAt"]), sent_at_unix)
+        self.assertAlmostEqual(protocol.from_apple_epoch(pong["repliedAt"]), sent_at_unix + 0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

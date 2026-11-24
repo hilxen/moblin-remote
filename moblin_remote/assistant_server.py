@@ -7,15 +7,24 @@ whatever was there before, same as Moblin's own RemoteControlAssistant.
 from __future__ import annotations
 
 import asyncio
+import collections
 import hmac
 import logging
 import secrets
+import time
 
 from . import protocol
 
 logger = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT_S = 5
+
+# How long a telemetry sample stays in the rolling buffer GET /telemetry serves
+# from - srt-post-process's telemetry_logger.py interpolates between samples in
+# this window to align a reading to a specific video frame's timestamp, so this
+# needs to comfortably cover its polling interval plus normal jitter, not just
+# hold the single latest sample.
+TELEMETRY_BUFFER_WINDOW_S = 3.0
 
 
 class AssistantServer:
@@ -27,9 +36,32 @@ class AssistantServer:
         self._salt = ""
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[str]] = {}
+        # The phone runs the real (round-trip-based) clock-offset estimate and
+        # applies it before sending capturedAt - this assistant never adjusts
+        # incoming timestamps itself. _approx_offset_s is a cruder, one-way-only
+        # estimate (assistant has no way to measure its own RTT to the phone from
+        # a ping alone) kept purely for GET /telemetry observability/debugging.
+        self._approx_offset_s: float | None = None
+        self._telemetry_buffer: collections.deque[dict] = collections.deque()
 
     def is_connected(self) -> bool:
         return self._ws is not None and self._identified
+
+    def latest_telemetry(self) -> dict | None:
+        self._drop_stale_telemetry()
+        return self._telemetry_buffer[-1] if self._telemetry_buffer else None
+
+    def telemetry_window(self) -> list[dict]:
+        self._drop_stale_telemetry()
+        return list(self._telemetry_buffer)
+
+    def clock_sync_status(self) -> dict:
+        return {"approxOffsetS": self._approx_offset_s}
+
+    def _drop_stale_telemetry(self) -> None:
+        cutoff = time.time() - TELEMETRY_BUFFER_WINDOW_S
+        while self._telemetry_buffer and self._telemetry_buffer[0]["captured_at"] < cutoff:
+            self._telemetry_buffer.popleft()
 
     async def handler(self, websocket) -> None:
         if self._ws is not None:
@@ -63,11 +95,38 @@ class AssistantServer:
         if case == "identify":
             await self._handle_identify(fields)
         elif case == "ping":
-            await self._send(protocol.encode_pong())
+            await self._handle_ping(fields)
         elif case == "response":
             self._handle_response(fields)
+        elif case == "event":
+            self._handle_event(fields)
         else:
             logger.debug("Ignoring unhandled message case: %s", case)
+
+    async def _handle_ping(self, fields: dict) -> None:
+        sent_at_unix = protocol.from_apple_epoch(fields["sentAt"])
+        self._approx_offset_s = time.time() - sent_at_unix
+        await self._send(protocol.encode_pong(echoed_sent_at_unix_s=sent_at_unix))
+
+    def _handle_event(self, fields: dict) -> None:
+        try:
+            event_case, event_fields = protocol.decode_event(fields)
+        except protocol.ProtocolError as e:
+            logger.warning("Dropping unparseable event: %s", e)
+            return
+        if event_case == "telemetry":
+            self._handle_telemetry(event_fields)
+        # Other event cases (state/log/status/scoreboard/...) aren't needed here -
+        # moblin-remote only exists to bridge toast/bitrate/telemetry, not the
+        # full remote-control surface.
+
+    def _handle_telemetry(self, event_fields: dict) -> None:
+        try:
+            sample = protocol.decode_telemetry(event_fields)
+        except (KeyError, TypeError) as e:
+            logger.warning("Dropping malformed telemetry sample: %r (%s)", event_fields, e)
+            return
+        self._telemetry_buffer.append(sample)
 
     async def _handle_identify(self, fields: dict) -> None:
         authentication = fields.get("authentication", "")

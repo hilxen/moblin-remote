@@ -60,7 +60,27 @@ def make_app(assistant: AssistantServer) -> web.Application:
     async def get_health(_request: web.Request) -> web.Response:
         return web.json_response({"phoneConnected": assistant.is_connected()})
 
+    async def get_telemetry(_request: web.Request) -> web.Response:
+        samples = [
+            {
+                "latitude": s["latitude"],
+                "longitude": s["longitude"],
+                "course": s["course"],
+                "speed": s["speed"],
+                "deviceHeadingDegrees": s["device_heading_degrees"],
+                "horizontalAccuracy": s["horizontal_accuracy"],
+                "capturedAt": s["captured_at"],
+            }
+            for s in assistant.telemetry_window()
+        ]
+        return web.json_response({
+            "phoneConnected": assistant.is_connected(),
+            "samples": samples,
+            "clockSync": assistant.clock_sync_status(),
+        })
+
     app.router.add_post("/toast", post_toast)
     app.router.add_post("/server-bitrate", post_server_bitrate)
     app.router.add_get("/health", get_health)
+    app.router.add_get("/telemetry", get_telemetry)
     return app

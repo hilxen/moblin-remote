@@ -1,14 +1,17 @@
 # moblin-remote
 
-A small always-on bridge that lets anything running on this box pop a native
-toast alert on the phone running Moblin - a Twitch chat command, a bitrate
-monitor, whatever else shows up later - without any of those producers
-knowing about Moblin's remote-control protocol.
+A small always-on bridge between this box and the phone running Moblin, in
+both directions: anything here can pop a native toast or feed a bitrate
+reading to the phone, and the phone continuously pushes its own GPS/heading
+telemetry back here for anything that wants it - all without the producers
+or consumers on either side knowing about Moblin's remote-control protocol.
 
 ```
 chat bot          ──┐
 bitrate monitor   ──┼──► POST 127.0.0.1:8990/{toast,server-bitrate} ──► moblin-remote ──wss──► phone (Moblin)
 (anything else)   ──┘
+
+map overlay renderer  ◄── GET 127.0.0.1:8990/telemetry ──  moblin-remote  ◄──wss── phone (Moblin)
 ```
 
 Moblin's authenticated remote control is a streamer/assistant pair: the
@@ -17,7 +20,9 @@ the server. `moblin-remote` plays the assistant role, so the phone just
 needs a stable public endpoint to connect to - this box.
 
 This depends on the `showToast` and `setServerBitrate` remote-control
-commands in [Moblin](https://github.com/eerimoq/moblin).
+commands in [Moblin](https://github.com/eerimoq/moblin), plus a `telemetry`
+event and timestamped `ping`/`pong` that are personal-fork-only additions
+(not upstreamed) on `moblin-telemetry-map`.
 
 ## Protocol
 
@@ -32,8 +37,15 @@ Reverse-engineered from `Moblin/RemoteControl/RemoteControl.swift` /
   streamer computes `SHA256(SHA256(password + salt).base64 + challenge).base64`
   and sends it back as `identify` -> assistant replies `identified`.
 - Streamer sends an app-level `ping` roughly every 30s; reply `pong` or it
-  will reconnect.
+  will reconnect. Both now carry timestamps (`ping(sentAt:)` /
+  `pong(echoedSentAt:, repliedAt:)`) so the phone can run a clock-offset
+  estimate against this box's clock - see `GET /telemetry` below.
 - Requests/responses are matched by an integer `id`.
+- Date fields on the wire (`sentAt`, `repliedAt`, `capturedAt`) are seconds
+  since Apple's reference date (2001-01-01T00:00:00Z) - Swift's
+  `JSONEncoder`/`JSONDecoder` default `Date` strategy - **not** Unix epoch.
+  `protocol.py`'s `to_apple_epoch`/`from_apple_epoch` handle the conversion;
+  nothing else in this codebase should touch one of these fields directly.
 
 ## Local dev
 
@@ -114,3 +126,29 @@ you send. A few things worth getting right when computing it:
   yet" - worth keeping distinct in whatever ends up showing this value.
 
 `GET /health` returns `{"phoneConnected": true|false}`.
+
+## `GET /telemetry`
+
+```json
+{
+  "phoneConnected": true,
+  "samples": [
+    {"latitude": 40.70, "longitude": -74.02, "course": 180.5, "speed": 12.3,
+     "deviceHeadingDegrees": 181.2, "horizontalAccuracy": 5.0,
+     "capturedAt": 1795493637.59}
+  ],
+  "clockSync": {"approxOffsetS": 0.01}
+}
+```
+
+Pull-based, the mirror image of `/toast`/`/server-bitrate`: a consumer (the
+server-side map overlay renderer) polls this instead of moblin-remote
+pushing to it. `samples` is a short rolling window (a few seconds), not just
+the single latest reading, so a consumer that needs to align a sample to a
+specific moment in time (e.g. a video frame's own timestamp) can interpolate
+between two samples rather than only ever seeing the most recent one.
+`capturedAt` is Unix epoch seconds and is already corrected for clock offset
+by the phone itself (see the `ping`/`pong` note above) - treat it as this
+box's own wall-clock time, not the phone's. `clockSync.approxOffsetS` is a
+cruder, one-way-only estimate kept for observability/debugging only; it is
+not applied to `capturedAt` and isn't needed by a normal consumer.
