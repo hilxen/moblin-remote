@@ -119,16 +119,23 @@ def decode_event(fields: dict[str, Any]) -> tuple[str, dict[str, Any]]:
 
 def decode_telemetry(event_fields: dict[str, Any]) -> dict[str, Any]:
     """Returns the telemetry sample with capturedAt converted to Unix epoch seconds,
-    given the fields of a `telemetry` event case (see decode_event())."""
-    location = event_fields.get("location") or {}
+    given the fields of a `telemetry` event case (see decode_event()).
+
+    `RemoteControlEvent.telemetry(data: RemoteControlTelemetry)` labels its
+    associated value, so Swift's Codable synthesis nests the actual
+    RemoteControlTelemetry fields one level deeper than an unlabeled case
+    would - `{"data": {<fields>}}` - which decode_event() doesn't peel (it
+    only unwraps the outer event envelope, not a case's own label)."""
+    fields = event_fields.get("data", event_fields)
+    location = fields.get("location") or {}
     return {
         "latitude": location.get("latitude"),
         "longitude": location.get("longitude"),
         "course": location.get("course"),
         "speed": location.get("speed"),
-        "device_heading_degrees": event_fields.get("deviceHeadingDegrees"),
-        "horizontal_accuracy": event_fields.get("horizontalAccuracy"),
-        "captured_at": from_apple_epoch(event_fields["capturedAt"]),
+        "device_heading_degrees": fields.get("deviceHeadingDegrees"),
+        "horizontal_accuracy": fields.get("horizontalAccuracy"),
+        "captured_at": from_apple_epoch(fields["capturedAt"]),
     }
 
 
